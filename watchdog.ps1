@@ -39,6 +39,12 @@ while ($true) {
     Add-Content -LiteralPath $log -Value "[$stopped] [WATCHDOG] Bot stopped cleanly; watchdog is exiting."
     break
   }
+  if ($exitCode -eq 75) {
+    Add-Content -LiteralPath $log -Value "[$stopped] [WATCHDOG] Planned daily restart; relaunching bot in 3 seconds."
+    Start-Sleep -Seconds 3
+    $restartDelay = 10
+    continue
+  }
   if (((Get-Date) - $runStarted).TotalMinutes -ge 10) { $restartDelay = 10 }
   Add-Content -LiteralPath $errorLog -Value "[$stopped] [WATCHDOG] Bot exited with code $exitCode; restarting in $restartDelay seconds."
   Start-Sleep -Seconds $restartDelay

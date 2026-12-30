@@ -4,6 +4,7 @@ cookies.txt
 maintenance-state.json
 cookie-health.json
 bot-mode.json
+restart-notices.json
 
 # Node.js specific files
 node_modules/

@@ -33,6 +33,10 @@ const guildQueues = new Map();
 const guildQueueInitializations = new Map();
 let ytdlpUpdatePromise = null;
 let presenceTimer = null;
+// Resolve queued YouTube targets serially so long playlists are prepared ahead
+// without creating a burst of extractor requests across guilds.
+let resolutionTail = Promise.resolve();
+let nextPrefetchAt = 0;
 const playableAttachmentExtensions = new Set([
   '.aac', '.flac', '.m4a', '.mkv', '.mov', '.mp3', '.mp4', '.ogg', '.opus', '.wav', '.webm', '.wma',
 ]);
@@ -353,7 +357,9 @@ async function withRecovery(operation, { label, retries, allowYtdlpUpdate = fals
     } catch (error) {
       const permanent = isPermanentMediaError(error);
       console.error(`[RECOVERY] ${label} failed (attempt ${attempt + 1}/${retries + 1}, permanent=${permanent}):`, errorText(error));
-      if (permanent || attempt >= retries) throw error;
+      // Authentication/access challenges must reach the cookie-fallback layer
+      // immediately; retrying the same public request first only adds traffic.
+      if (permanent || isCookieError(error) || attempt >= retries) throw error;
       if (allowYtdlpUpdate && !updated && suggestsYtdlpUpdate(error)) {
         updated = await updateYtdlp(`${label} extractor failure`);
       }
@@ -744,20 +750,9 @@ function externalMatchDetails(song, candidate) {
 async function resolveExternalSong(song) {
   const artist = song.spotifyArtist || song.appleMusicArtist;
   const title = song.spotifyTrackName || song.appleMusicTrackName;
-  const queries = [
-    `${artist} ${title} official audio`,
-    `"${title}" "${artist}"`,
-    `${artist} ${title}`,
-  ].filter((query, index, all) => query.trim() && all.indexOf(query) === index);
-  const candidatesByUrl = new Map();
-  for (const query of queries) {
-    const results = await searchYouTube(query, 12);
-    for (const candidate of results) {
-      const existing = candidatesByUrl.get(candidate.url);
-      if (!existing || candidate.score > existing.score) candidatesByUrl.set(candidate.url, candidate);
-    }
-  }
-  const candidates = [...candidatesByUrl.values()]
+  // One contextual search is enough for a first pass. The previous three
+  // searches multiplied YouTube traffic before the bot even tried playback.
+  const candidates = (await searchYouTube(`${artist} ${title} official audio`, 8))
     .map((candidate) => ({ candidate, match: externalMatchDetails(song, candidate) }))
     .sort((a, b) => b.match.score - a.match.score);
   const sourceName = song.spotifyQuery ? 'SPOTIFY' : 'APPLE MUSIC';
@@ -767,8 +762,9 @@ async function resolveExternalSong(song) {
       rejected.slice(0, 5).map(({ candidate, match }) => `${candidate.title} (${match.reason})`).join('; '));
   }
   let lastError;
-  for (const { candidate, match } of candidates) {
-    if (!match.accepted) continue;
+  const accepted = candidates.filter(({ match }) => match.accepted);
+  const attempts = accepted.length ? accepted.slice(0, 3) : [];
+  for (const { candidate } of attempts) {
     try {
       const resolved = await resolveSong(candidate.url);
       return {
@@ -780,9 +776,21 @@ async function resolveExternalSong(song) {
       };
     } catch (error) {
       lastError = error;
+      // A challenge is a source-wide condition, not a reason to hammer every
+      // search result. Cookies are still tried by resolveSong when required.
+      if (isCookieError(error)) break;
     }
   }
-  throw lastError || new Error(`No playable YouTube match found for ${song.title}`);
+  const failure = lastError || new Error(`No confident YouTube match found for ${song.title}`);
+  failure.matchChoices = candidates.slice(0, 5).map(({ candidate, match }) => ({
+    url: candidate.url,
+    title: candidate.title,
+    sourceChannel: candidate.sourceChannel,
+    duration: candidate.duration,
+    score: match.score,
+    accepted: match.accepted,
+  }));
+  throw failure;
 }
 
 function extractAppleMusicUrls(input) {
@@ -996,6 +1004,66 @@ async function resolveSong(url) {
     youtubeMusicFallback,
     youtubeMusicFallbackAttempted: youtubeMusicFallback,
   };
+}
+
+function songNeedsResolution(song) {
+  return Boolean((song.spotifyQuery || song.appleMusicQuery) && !song.metadataValidated) ||
+    Boolean(song.sourcePlaylist && !song.metadataValidated && !song.discordAttachment);
+}
+
+async function resolveQueuedSong(song) {
+  if (song.spotifyQuery || song.appleMusicQuery) return resolveExternalSong(song);
+  if (song.sourcePlaylist && !song.metadataValidated && !song.discordAttachment) {
+    const resolved = await resolveSong(song.url);
+    return {
+      ...song,
+      ...resolved,
+      sourcePlaylist: song.sourcePlaylist,
+      sourceChannel: resolved.sourceChannel || song.sourceChannel,
+      metadataValidated: true,
+    };
+  }
+  return song;
+}
+
+function scheduleSongResolution(state, song) {
+  if (!songNeedsResolution(song)) return Promise.resolve(song);
+  if (song.resolutionPromise) return song.resolutionPromise;
+  song.resolutionState = 'queued';
+  const task = resolutionTail.then(async () => {
+    if (guildQueues.get(state.guildId) !== state ||
+        (state.nowPlaying !== song && !state.songs.includes(song))) {
+      if (guildQueues.get(state.guildId) === state) prefetchQueuedSongs(state);
+      return song;
+    }
+    const delay = Math.max(0, nextPrefetchAt - Date.now());
+    if (delay) await sleep(delay);
+    song.resolutionState = 'resolving';
+    try {
+      Object.assign(song, await resolveQueuedSong(song));
+      song.resolutionState = 'ready';
+      return song;
+    } catch (error) {
+      song.resolutionError = error;
+      song.resolutionCandidates = error.matchChoices || [];
+      song.resolutionState = 'failed';
+      throw error;
+    } finally {
+      nextPrefetchAt = Date.now() + config.playlistPrefetchInterval;
+      prefetchQueuedSongs(state);
+    }
+  });
+  song.resolutionPromise = task;
+  // Keep the global serial chain usable after one bad/private/deleted item.
+  resolutionTail = task.catch(() => {});
+  return task;
+}
+
+function prefetchQueuedSongs(state) {
+  // Keep one lookahead task per server. Selecting the next item after each
+  // completion means a newly inserted song can jump ahead of a long playlist.
+  const nextSong = state.songs.find((song) => songNeedsResolution(song) && !song.resolutionPromise);
+  if (nextSong) scheduleSongResolution(state, nextSong).catch(() => {});
 }
 
 function normalizeSearchText(value) {
@@ -1269,29 +1337,25 @@ async function playNext(guildId) {
       try {
         const externalTitle = song.title;
         const sourceName = song.spotifyQuery ? 'SPOTIFY' : 'APPLE MUSIC';
-        song = await resolveExternalSong(song);
+        await scheduleSongResolution(state, song);
         state.nowPlaying = song;
-        console.log(`[${sourceName}] Resolved ${externalTitle} to ${song.title}.`);
+        console.log(`[${sourceName}] Prepared ${externalTitle} as ${song.title}.`);
       } catch (error) {
         const sourceName = song.spotifyQuery ? 'Spotify' : 'Apple Music';
         console.error(`[${sourceName.toUpperCase()}] Could not resolve ${song.title}:`, errorText(error));
-        await logAndSend(state.textChannel, `I couldn't find a playable match for ${sourceName} track **${song.title}**, so I'm skipping it.`);
-        state.playing = false;
-        state.nowPlaying = null;
-        setImmediate(() => playNext(guildId));
-        return;
+        const selected = await askForExternalMatch(state, song);
+        if (!selected) {
+          await logAndSend(state.textChannel, `I couldn't find a playable match for ${sourceName} track **${song.title}**, so I'm skipping it.`);
+          state.playing = false;
+          state.nowPlaying = null;
+          setImmediate(() => playNext(guildId));
+          return;
+        }
       }
     }
     if (song.sourcePlaylist && !song.metadataValidated) {
       try {
-        const resolved = await resolveSong(song.url);
-        song = {
-          ...song,
-          ...resolved,
-          sourcePlaylist: song.sourcePlaylist,
-          sourceChannel: resolved.sourceChannel || song.sourceChannel,
-          metadataValidated: true,
-        };
+        await scheduleSongResolution(state, song);
         state.nowPlaying = song;
       } catch (error) {
         console.error(`[RECOVERY] Playlist entry validation failed for ${song.title}:`, errorText(error));
@@ -1381,6 +1445,7 @@ async function initializeQueue(message) {
     behaviors: { noSubscriber: NoSubscriberBehavior.Pause },
   });
   state = {
+    guildId,
     connection, player, songs: [], playing: false, nowPlaying: null,
     current: null, textChannel: message.channel, idleTimer: null, leaveAfterCurrent: false,
     voiceChannelId: voiceChannel.id, voiceStatusLastText: null, voiceStatusTarget: null,
@@ -1500,12 +1565,12 @@ async function getOrCreateQueue(message) {
 
 const activePrompts = new Set();
 
-function waitForUserChoice(message, validChoices, timeoutMs = 45_000) {
+function waitForUserChoice(message, validChoices, timeoutMs = 45_000, requesterId = message.author.id) {
   const allowed = new Set(validChoices.map((choice) => String(choice).toLowerCase()));
   return new Promise((resolve) => {
     let settled = false;
     const collector = message.channel.createMessageCollector({
-      filter: (reply) => reply.author.id === message.author.id && !reply.author.bot,
+      filter: (reply) => reply.author.id === requesterId && !reply.author.bot,
       time: timeoutMs,
     });
     collector.on('collect', (reply) => {
@@ -1524,6 +1589,41 @@ function waitForUserChoice(message, validChoices, timeoutMs = 45_000) {
   });
 }
 
+async function askForExternalMatch(state, song) {
+  const choices = song.resolutionCandidates || [];
+  const requesterId = song.requesterId;
+  if (!choices.length || !requesterId) return false;
+  const promptKey = `${state.guildId}:${requesterId}`;
+  if (activePrompts.has(promptKey)) return false;
+  activePrompts.add(promptKey);
+  try {
+    const options = choices.map((candidate, index) =>
+      `**${index + 1}. ${candidate.title}** -- ${candidate.sourceChannel || 'Unknown channel'} -- ${formatDuration(candidate.duration)}${candidate.accepted ? '' : ' -- possible mismatch'}`,
+    ).join('\n');
+    await logAndSend(state.textChannel,
+      `🔎 **I couldn't confirm a close YouTube match for ${song.title}.** <@${requesterId}>, choose **1-${choices.length}**, or **x** to skip.\n${options}`);
+    const choice = await waitForUserChoice(
+      { channel: state.textChannel, author: { id: requesterId } },
+      [...choices.map((_, index) => String(index + 1)), 'x'],
+      45_000,
+      requesterId,
+    );
+    if (!choice || choice === 'x') return false;
+    const candidate = choices[Number(choice) - 1];
+    if (!candidate) return false;
+    const resolved = await resolveSong(candidate.url);
+    Object.assign(song, resolved, { metadataValidated: true, resolutionState: 'ready' });
+    await logAndSend(state.textChannel, `🎶 **Match selected:** ${song.title} -- ${resolved.title}`);
+    return true;
+  } catch (error) {
+    console.error(`[MATCH] Selected alternative failed for ${song.title}:`, errorText(error));
+    await logAndSend(state.textChannel, `I couldn't prepare that selected match for **${song.title}**.`);
+    return false;
+  } finally {
+    activePrompts.delete(promptKey);
+  }
+}
+
 async function enqueueSong(message, song, insertAtFront = false) {
   let state;
   try {
@@ -1537,9 +1637,10 @@ async function enqueueSong(message, song, insertAtFront = false) {
   if (state.songs.length >= config.maxQueueSize) {
     return logAndReply(message, `The queue is full (${config.maxQueueSize} songs). Try again later.`);
   }
-  const queuedSong = { ...song, playbackAttempts: 0 };
+  const queuedSong = { ...song, requesterId: message.author.id, playbackAttempts: 0 };
   if (insertAtFront) state.songs.unshift(queuedSong);
   else state.songs.push(queuedSong);
+  prefetchQueuedSongs(state);
   const action = insertAtFront ? 'Inserted at queue position 1' : 'Queued';
   await logAndReply(message, `📻 **${action}:** ${song.title} -- \`${formatDuration(song.duration)}\``);
   playNext(message.guild.id);
@@ -1564,7 +1665,8 @@ async function enqueueSongBatch(message, songs, title, label = 'Playlist') {
   }
 
   state.textChannel = message.channel;
-  state.songs.push(...songsToAdd);
+  state.songs.push(...songsToAdd.map((song) => ({ ...song, requesterId: message.author.id })));
+  prefetchQueuedSongs(state);
   const omitted = songs.length - songsToAdd.length;
   const suffix = omitted > 0 ? ` The queue limit left out ${omitted} song${omitted === 1 ? '' : 's'}.` : '';
   await logAndReply(message, `📻 **${label} queued:** ${songsToAdd.length} songs from **${title}**.${suffix}`);
@@ -2078,19 +2180,153 @@ client.on('voiceStateUpdate', (oldState, newState) => {
   });
 });
 
+const restartTimers = [];
+let isShuttingDown = false;
+
+async function notifyActiveServers(content) {
+  const sends = [];
+  for (const [guildId, state] of guildQueues) {
+    const channel = state.textChannel;
+    if (!channel?.send) continue;
+    sends.push(channel.send(content).then(() => {
+      console.log(`[RESTART] Sent maintenance notice to active server ${guildId}.`);
+    }).catch((error) => {
+      console.error(`[RESTART] Could not send maintenance notice to active server ${guildId}:`, errorText(error));
+    }));
+  }
+  await Promise.all(sends);
+}
+
+function easternParts(date) {
+  const values = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/New_York',
+    year: 'numeric', month: 'numeric', day: 'numeric',
+    hour: 'numeric', minute: 'numeric', second: 'numeric', hourCycle: 'h23',
+  }).formatToParts(date);
+  return Object.fromEntries(values.filter((part) => part.type !== 'literal').map((part) => [part.type, Number(part.value)]));
+}
+
+function easternDateTimeToUtc(parts) {
+  const target = Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second || 0);
+  let guess = target;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const local = easternParts(new Date(guess));
+    const represented = Date.UTC(local.year, local.month - 1, local.day, local.hour, local.minute, local.second);
+    guess += target - represented;
+  }
+  return new Date(guess);
+}
+
+function nextEasternRestartTime(now = new Date()) {
+  const local = easternParts(now);
+  let target = easternDateTimeToUtc({ ...local, hour: 6, minute: 0, second: 0 });
+  if (target <= now) {
+    const nextDay = new Date(Date.UTC(local.year, local.month - 1, local.day + 1));
+    target = easternDateTimeToUtc({
+      year: nextDay.getUTCFullYear(), month: nextDay.getUTCMonth() + 1, day: nextDay.getUTCDate(),
+      hour: 6, minute: 0, second: 0,
+    });
+  }
+  return target;
+}
+
+function saveRestartNoticeTargets() {
+  const channels = [...guildQueues.values()]
+    .map((state) => state.textChannel)
+    .filter((channel) => channel?.id && channel.guild?.id)
+    .map((channel) => ({ guildId: channel.guild.id, channelId: channel.id }));
+  const unique = [...new Map(channels.map((item) => [item.guildId, item])).values()];
+  fs.writeFileSync(config.restartNoticeStatePath, JSON.stringify({ channels: unique }, null, 2), { mode: 0o600 });
+  return unique;
+}
+
+async function sendRestartReturnNotices() {
+  let saved;
+  try {
+    if (!fs.existsSync(config.restartNoticeStatePath)) return;
+    saved = JSON.parse(fs.readFileSync(config.restartNoticeStatePath, 'utf8'));
+  } catch (error) {
+    console.error('[RESTART] Could not read saved restart notice targets:', errorText(error));
+    return;
+  }
+
+  const failed = [];
+  for (const item of saved.channels || []) {
+    try {
+      const channel = await client.channels.fetch(item.channelId);
+      if (!channel?.send || channel.guildId !== item.guildId) throw new Error('Saved channel is unavailable or no longer belongs to its server.');
+      await channel.send('✅ **Grunko is back online** after scheduled maintenance.');
+      console.log(`[RESTART] Sent return notice to active server ${item.guildId}.`);
+    } catch (error) {
+      failed.push(item);
+      console.error(`[RESTART] Could not send return notice to active server ${item.guildId}:`, errorText(error));
+    }
+  }
+  try {
+    if (failed.length) fs.writeFileSync(config.restartNoticeStatePath, JSON.stringify({ channels: failed }, null, 2), { mode: 0o600 });
+    else fs.unlinkSync(config.restartNoticeStatePath);
+  } catch (error) {
+    console.error('[RESTART] Could not update saved restart notice targets:', errorText(error));
+  }
+}
+
+async function performDailyRestart() {
+  if (isShuttingDown) return;
+  console.log('[RESTART] Daily 6:00 AM Eastern restart is starting.');
+  await notifyActiveServers('🔄 **Grunko is restarting now** for daily maintenance. I’ll be back shortly.');
+  const targets = saveRestartNoticeTargets();
+  console.log(`[RESTART] Saved ${targets.length} active-server return notice target(s).`);
+  await shutdown(75);
+}
+
+function scheduleDailyRestart() {
+  for (const timer of restartTimers) clearTimeout(timer);
+  restartTimers.length = 0;
+  const target = nextEasternRestartTime();
+  const warnings = [
+    [60 * 60_000, '⏰ **Grunko will restart in 1 hour** for daily maintenance.'],
+    [30 * 60_000, '⏰ **Grunko will restart in 30 minutes** for daily maintenance.'],
+    [5 * 60_000, '⏰ **Grunko will restart in 5 minutes** for daily maintenance.'],
+    [60_000, '⏰ **Grunko will restart in 1 minute** for daily maintenance.'],
+  ];
+  for (const [offset, message] of warnings) {
+    const delay = target.getTime() - offset - Date.now();
+    if (delay >= 0) {
+      const timer = setTimeout(() => notifyActiveServers(message), delay);
+      timer.unref();
+      restartTimers.push(timer);
+    }
+  }
+  const restartDelay = Math.max(0, target.getTime() - Date.now());
+  const timer = setTimeout(() => performDailyRestart().catch((error) => {
+    console.error('[RESTART] Scheduled restart failed; watchdog will recover the bot:', errorText(error));
+    shutdown(1);
+  }), restartDelay);
+  timer.unref();
+  restartTimers.push(timer);
+  console.log(`[RESTART] Daily restart scheduled for ${target.toLocaleString('en-US', { timeZone: 'America/New_York' })} Eastern.`);
+}
+
 client.once('clientReady', () => {
   console.log(`Logged in as ${client.user.tag}`);
   updateBotPresence();
   presenceTimer = setInterval(updateBotPresence, 60_000);
   presenceTimer.unref();
+  sendRestartReturnNotices().catch((error) => console.error('[RESTART] Return notice processing failed:', errorText(error)));
+  scheduleDailyRestart();
   updateYtdlp('startup maintenance');
   setInterval(() => updateYtdlp('scheduled daily maintenance'), config.ytdlpUpdateInterval).unref();
 });
 client.on('error', (error) => console.error('Discord client error:', error));
 
-function shutdown(code = 0) {
+async function shutdown(code = 0) {
+  if (isShuttingDown) return;
+  isShuttingDown = true;
   if (presenceTimer) clearInterval(presenceTimer);
-  guildQueues.forEach((_, id) => destroyQueue(id));
+  for (const timer of restartTimers) clearTimeout(timer);
+  await Promise.all([...guildQueues.keys()].map((id) => destroyQueue(id).catch((error) => {
+    console.error(`[RESTART] Could not close voice session for ${id}:`, errorText(error));
+  })));
   client.destroy();
   process.exit(code);
 }

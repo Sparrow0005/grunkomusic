@@ -60,6 +60,8 @@ Search selections accept `1` through `5`, or `x` to cancel. Queue displays use b
 - Spotify and Apple Music song and playlist links are accepted directly by `-play` or `-p`.
 - File playback accepts one attached file or pasted Discord attachment URL from a restricted audio/video format list, up to 25 MiB.
 - Spotify and Apple Music provide metadata only. Playback uses a title-, artist-, and duration-matched YouTube source.
+- Spotify, Apple Music, and YouTube playlist entries are pre-resolved in queue order while the current song plays. The resolved YouTube title and URL are cached on the queued item, so playback can start without repeating the search.
+- External tracks with no confidently matched result keep a short ranked choice list and ask the original requester to choose when that track reaches the front of the queue.
 - External playlists are limited to 100 queued songs.
 
 ## Status and privacy
@@ -74,7 +76,7 @@ Search selections accept `1` through `5`, or `x` to cancel. Queue displays use b
 ## Recovery behavior
 
 - Metadata, voice connection, and playback operations use bounded retries.
-- The bot tries public YouTube access first and only uses cookies when authentication is required.
+- The bot tries public YouTube access first and only retries with cookies when YouTube reports an authentication or access challenge. Playlist prefetch is serialized across servers and spaces requests to avoid a burst of lookups.
 - Cookies that still receive an authentication challenge are marked unhealthy.
 - Cookie expiration is never announced in a server. After an authentication-related download failure, the bot privately DMs `@sparrow05` at most once every 24 hours.
 - Only the configured owner Discord ID can replace cookies by DM using `cookies` with one attached Netscape-format cookie file. A leading dash is optional in owner DMs. The file is validated before installation, immediately tested against an authentication-required YouTube video, and its contents are never logged.
@@ -83,6 +85,7 @@ Search selections accept `1` through `5`, or `x` to cancel. Queue displays use b
 - Spotify and Apple Music matches require strong title, artist, and duration agreement.
 - yt-dlp checks for updates at startup, once daily, and after recognized extractor failures.
 - The watchdog restarts crashes with exponential backoff and rotates logs larger than 10 MB.
+- A planned daily restart runs at 6:00 AM America/New_York time. Only servers where the bot is active in voice receive the 1-hour, 30-minute, 5-minute, 1-minute, and restarting notices; those same servers receive a return notice after restart.
 - The bot disconnects immediately and clears that server's queue when the last human listener leaves its voice channel.
 - When humans remain but playback is idle, the bot disconnects after 10 minutes.
 
