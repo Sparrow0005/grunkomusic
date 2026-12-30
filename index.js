@@ -449,8 +449,10 @@ function buildQueueEmbed(guildId, requestedPage = 0) {
   return { embeds: [embed], components: [row] };
 }
 
-function ytdlpOptions(useCookies = true) {
-  return useCookies && cookiesAreUsable() ? { cookies: config.cookiesFilePath } : {};
+function ytdlpOptions(cookieSource = 'none') {
+  if (cookieSource === 'firefox') return { cookiesFromBrowser: 'firefox' };
+  if (cookieSource === 'file' && cookiesAreUsable()) return { cookies: config.cookiesFilePath };
+  return {};
 }
 
 function youtubeChallengeOptions() {
@@ -638,14 +640,30 @@ function musicSearchScore(entry, index, query) {
 }
 
 async function searchYouTube(query, resultLimit = 5) {
-  const info = await withRecovery(() => ytdlp(`ytsearch12:${query}`, {
+  const fileCookiesAvailable = cookiesAreUsable();
+  const lookup = (cookieSource) => withRecovery(() => ytdlp(`ytsearch12:${query}`, {
     dumpSingleJson: true,
     flatPlaylist: true,
     playlistEnd: 12,
     noWarnings: true,
     socketTimeout: 15,
     ...youtubeChallengeOptions(),
+    ...ytdlpOptions(cookieSource),
   }), { label: 'YouTube search', retries: config.metadataRetries, allowYtdlpUpdate: true });
+  let info;
+  try {
+    info = await lookup('none');
+  } catch (error) {
+    if (!isCookieError(error)) throw error;
+    console.log('[RECOVERY] YouTube search needs authenticated access; trying the signed-in Firefox profile.');
+    try {
+      info = await lookup('firefox');
+    } catch (firefoxError) {
+      if (!fileCookiesAvailable) throw firefoxError;
+      console.warn('[RECOVERY] Firefox cookie access failed during search; trying cookies.txt.');
+      info = await lookup('file');
+    }
+  }
 
   return (info.entries || [])
     .filter((entry) => entry?.id && /^[A-Za-z0-9_-]{11}$/.test(entry.id))
@@ -906,30 +924,40 @@ async function readAppleMusic(url, type) {
 
 async function resolvePlaylist(url, maxEntries) {
   const normalizedUrl = normalizePlaylistUrl(url);
-  const cookiesAvailable = cookiesAreUsable();
-  const lookup = (useCookies) => withRecovery(() => ytdlp(normalizedUrl, {
+  const fileCookiesAvailable = cookiesAreUsable();
+  const lookup = (cookieSource) => withRecovery(() => ytdlp(normalizedUrl, {
       dumpSingleJson: true,
       flatPlaylist: true,
       playlistEnd: maxEntries,
       noWarnings: true,
       socketTimeout: 15,
       ...youtubeChallengeOptions(),
-      ...ytdlpOptions(useCookies),
+      ...ytdlpOptions(cookieSource),
     }), { label: 'YouTube playlist lookup', retries: config.metadataRetries, allowYtdlpUpdate: true });
 
   let info;
-  let requiresCookies = false;
+  let cookieSource = 'none';
+  const cookieSourcesTried = [];
   try {
-    info = await lookup(false);
+    info = await lookup('none');
   } catch (error) {
-    if (!cookiesAvailable || !isCookieError(error)) throw error;
-    console.log('[RECOVERY] Playlist needs authentication; retrying with cookies.');
+    if (!isCookieError(error)) throw error;
+    console.log('[RECOVERY] Playlist needs authenticated access; trying the signed-in Firefox profile.');
+    cookieSourcesTried.push('firefox');
     try {
-      info = await lookup(true);
-      requiresCookies = true;
-    } catch (cookieError) {
-      if (isCookieError(cookieError)) markCookiesUnhealthy(cookieError);
-      throw cookieError;
+      info = await lookup('firefox');
+      cookieSource = 'firefox';
+    } catch (firefoxError) {
+      if (!fileCookiesAvailable) throw firefoxError;
+      console.warn('[RECOVERY] Firefox cookie access failed; trying the owner-provided cookies.txt fallback.');
+      cookieSourcesTried.push('file');
+      try {
+        info = await lookup('file');
+        cookieSource = 'file';
+      } catch (fileError) {
+        if (isCookieRejectionError(fileError)) markCookiesUnhealthy(fileError);
+        throw fileError;
+      }
     }
   }
 
@@ -942,7 +970,9 @@ async function resolvePlaylist(url, maxEntries) {
       title: entry.title || 'Unknown title',
       duration: Number(entry.duration) || null,
       playbackAttempts: 0,
-      requiresCookies,
+      requiresCookies: cookieSource !== 'none',
+      cookieSource,
+      cookieSourcesTried,
       sourcePlaylist: info.title || null,
       sourceChannel: entry.channel || entry.uploader || null,
       youtubeMusicFallback: /\s*-\s*Topic\s*$/i.test(entry.channel || entry.uploader || ''),
@@ -954,8 +984,8 @@ async function resolvePlaylist(url, maxEntries) {
 
 async function resolveSong(url) {
   const normalizedUrl = normalizeMediaUrl(url);
-  const cookiesAvailable = cookiesAreUsable();
-  const lookup = (useCookies, useYouTubeMusic = false) => withRecovery(() => ytdlp(normalizedUrl, {
+  const fileCookiesAvailable = cookiesAreUsable();
+  const lookup = (cookieSource, useYouTubeMusic = false) => withRecovery(() => ytdlp(normalizedUrl, {
       dumpSingleJson: true,
       noPlaylist: true,
       noWarnings: true,
@@ -963,35 +993,47 @@ async function resolveSong(url) {
       ...(useYouTubeMusic ? { format: 'bestaudio/best' } : {}),
       ...youtubeChallengeOptions(),
       ...youtubeMusicAccessOptions(useYouTubeMusic),
-      ...ytdlpOptions(useCookies),
+      ...ytdlpOptions(cookieSource),
     }), { label: 'YouTube metadata lookup', retries: config.metadataRetries, allowYtdlpUpdate: true });
   let info;
-  let requiresCookies = false;
+  let cookieSource = 'none';
+  const cookieSourcesTried = [];
   let youtubeMusicFallback = false;
   let triedYouTubeMusic = false;
   try {
-    info = await lookup(false);
+    info = await lookup('none');
   } catch (error) {
     if (isPermanentMediaError(error)) {
       triedYouTubeMusic = true;
       try {
         console.log('[RECOVERY] Standard YouTube access unavailable; trying the YouTube Music client.');
-        info = await lookup(false, true);
+        info = await lookup('none', true);
         youtubeMusicFallback = true;
       } catch (musicError) {
         error = musicError;
       }
     }
     if (!info) {
-      if (!cookiesAvailable || !isCookieError(error)) throw error;
-      console.log('[RECOVERY] Video needs authentication; retrying with cookies.');
+      if (!isCookieError(error)) throw error;
+      console.log('[RECOVERY] Video needs authenticated access; trying the signed-in Firefox profile.');
+      cookieSourcesTried.push('firefox');
       try {
-        info = await lookup(true, triedYouTubeMusic);
-        requiresCookies = true;
+        info = await lookup('firefox', triedYouTubeMusic);
+        cookieSource = 'firefox';
+      } catch (firefoxError) {
+        if (!fileCookiesAvailable) throw firefoxError;
+        console.warn('[RECOVERY] Firefox cookie access failed; trying the owner-provided cookies.txt fallback.');
+        cookieSourcesTried.push('file');
+        try {
+          info = await lookup('file', triedYouTubeMusic);
+          cookieSource = 'file';
+        } catch (fileError) {
+          if (isCookieRejectionError(fileError)) markCookiesUnhealthy(fileError);
+          throw fileError;
+        }
+      }
+      if (cookieSource !== 'none') {
         youtubeMusicFallback = triedYouTubeMusic;
-      } catch (cookieError) {
-        if (isCookieError(cookieError)) markCookiesUnhealthy(cookieError);
-        throw cookieError;
       }
     }
   }
@@ -1000,7 +1042,9 @@ async function resolveSong(url) {
     title: info.title || 'Unknown title',
     duration: Number(info.duration) || null,
     sourceChannel: info.channel || info.uploader || null,
-    requiresCookies,
+    requiresCookies: cookieSource !== 'none',
+    cookieSource,
+    cookieSourcesTried,
     youtubeMusicFallback,
     youtubeMusicFallbackAttempted: youtubeMusicFallback,
   };
@@ -1091,43 +1135,40 @@ async function findPlayableReplacement(song) {
   const context = [song.title, sourceArtist, song.sourcePlaylist].filter(Boolean).join(' ');
   let search;
   try {
-    search = await withRecovery(() => ytdlp(`ytsearch10:${context}`, {
-      dumpSingleJson: true,
-      flatPlaylist: true,
-      playlistEnd: 10,
-      noWarnings: true,
-      socketTimeout: 15,
-    }), { label: 'replacement search', retries: 1, allowYtdlpUpdate: true });
+    search = await searchYouTube(context, 10);
   } catch (error) {
     console.error('[RECOVERY] Replacement search failed:', errorText(error));
     return null;
   }
 
-  for (const entry of (search.entries || []).slice(0, 10)) {
-    if (!entry?.id || entry.id === originalId || !/^[A-Za-z0-9_-]{11}$/.test(entry.id)) continue;
+  for (const entry of search.slice(0, 10)) {
+    const candidateId = new URL(entry.url).searchParams.get('v');
+    if (!candidateId || candidateId === originalId) continue;
     const searchCandidate = {
       title: entry.title || '',
-      sourceChannel: entry.channel || entry.uploader || null,
+      sourceChannel: entry.sourceChannel || null,
     };
     if (!isContextualReplacement(song, searchCandidate)) continue;
     try {
-      const replacement = await resolveSong(`https://www.youtube.com/watch?v=${entry.id}`);
+      const replacement = await resolveSong(entry.url);
       if (replacement.duration && replacement.duration > 20 * 60) continue;
       if (!isContextualReplacement(song, replacement)) continue;
       return { ...replacement, playbackAttempts: 0, replacementAttempted: true };
     } catch (error) {
-      console.error(`[RECOVERY] Replacement candidate ${entry.id} was not playable:`, errorText(error));
+      console.error(`[RECOVERY] Replacement candidate ${candidateId} was not playable:`, errorText(error));
     }
   }
   return null;
 }
 
-function createAudioPipeline(url, requiresCookies = false, youtubeMusicFallback = false) {
+function createAudioPipeline(url, cookieSource = 'none', youtubeMusicFallback = false) {
   let intentionalShutdown = false;
   let downloadErrors = '';
   let ffmpegErrors = '';
   const output = new PassThrough();
-  const usedCookies = requiresCookies && cookiesAreUsable();
+  const usedCookieSource = cookieSource === 'firefox'
+    ? 'firefox'
+    : cookieSource === 'file' && cookiesAreUsable() ? 'file' : 'none';
   const download = ytdlp.exec(url, {
     format: 'bestaudio/best',
     output: '-',
@@ -1141,7 +1182,7 @@ function createAudioPipeline(url, requiresCookies = false, youtubeMusicFallback 
     socketTimeout: 15,
     ...youtubeChallengeOptions(),
     ...youtubeMusicAccessOptions(youtubeMusicFallback),
-    ...ytdlpOptions(usedCookies),
+    ...ytdlpOptions(usedCookieSource),
   }, { stdio: ['ignore', 'pipe', 'pipe'] });
   download.catch((error) => {
     if (intentionalShutdown) {
@@ -1201,7 +1242,7 @@ function createAudioPipeline(url, requiresCookies = false, youtubeMusicFallback 
     ffmpeg.kill();
   };
 
-  return { stream: output, cleanup, usedCookies };
+  return { stream: output, cleanup, usedCookieSource };
 }
 
 function createAttachmentAudioPipeline(url) {
@@ -1377,7 +1418,7 @@ async function playNext(guildId) {
     }
     const pipeline = song.discordAttachment
       ? createAttachmentAudioPipeline(song.url)
-      : createAudioPipeline(song.url, song.requiresCookies, song.youtubeMusicFallback);
+      : createAudioPipeline(song.url, song.cookieSource || (song.requiresCookies ? 'file' : 'none'), song.youtubeMusicFallback);
     const generation = Symbol('playback');
     state.current = { ...pipeline, generation, startedAt: Date.now(), intentionalStop: false };
     state.player.play(createAudioResource(pipeline.stream, {
@@ -1486,15 +1527,24 @@ async function initializeQueue(message) {
       if (state.recoveringGeneration === generation) state.recoveringGeneration = null;
       finishCurrent(guildId, generation);
     };
-    if (!state.current?.usedCookies && isCookieError(error) && cookiesAreUsable() && !song.cookieFallbackAttempted) {
-      song.cookieFallbackAttempted = true;
+    const cookieSourcesTried = new Set(song.cookieSourcesTried || []);
+    const usedCookieSource = state.current?.usedCookieSource || 'none';
+    let nextCookieSource = null;
+    if (isCookieError(error) && usedCookieSource === 'none' && !cookieSourcesTried.has('firefox')) {
+      nextCookieSource = 'firefox';
+    } else if (isCookieError(error) && usedCookieSource === 'firefox' && cookiesAreUsable() && !cookieSourcesTried.has('file')) {
+      nextCookieSource = 'file';
+    }
+    if (nextCookieSource) {
+      song.cookieSourcesTried = [...cookieSourcesTried, nextCookieSource];
+      song.cookieSource = nextCookieSource;
       song.requiresCookies = true;
       state.songs.unshift(song);
-      console.log(`[RECOVERY] ${song.title} needs authentication; retrying playback with cookies.`);
+      console.log(`[RECOVERY] ${song.title} needs authenticated playback; retrying with ${nextCookieSource === 'firefox' ? 'Firefox' : 'cookies.txt'}.`);
       finishRecovery();
       return;
     }
-    if (state.current?.usedCookies && isCookieRejectionError(error)) {
+    if (usedCookieSource === 'file' && isCookieRejectionError(error)) {
       markCookiesUnhealthy(error);
       await notifyOwnerAboutCookieFailure();
     }

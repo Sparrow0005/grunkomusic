@@ -76,7 +76,7 @@ Search selections accept `1` through `5`, or `x` to cancel. Queue displays use b
 ## Recovery behavior
 
 - Metadata, voice connection, and playback operations use bounded retries.
-- The bot tries public YouTube access first and only retries with cookies when YouTube reports an authentication or access challenge. Playlist prefetch is serialized across servers and spaces requests to avoid a burst of lookups.
+- The bot tries public YouTube access first. On an authentication or access challenge, it tries the signed-in Firefox profile, then the owner-provided `cookies.txt` fallback. Firefox must be signed in under the same Windows account that runs the bot. Playlist prefetch is serialized across servers and spaces requests to avoid a burst of lookups.
 - Cookies that still receive an authentication challenge are marked unhealthy.
 - Cookie expiration is never announced in a server. After an authentication-related download failure, the bot privately DMs `@sparrow05` at most once every 24 hours.
 - Only the configured owner Discord ID can replace cookies by DM using `cookies` with one attached Netscape-format cookie file. A leading dash is optional in owner DMs. The file is validated before installation, immediately tested against an authentication-required YouTube video, and its contents are never logged.
